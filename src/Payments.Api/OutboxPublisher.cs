@@ -91,6 +91,7 @@ public class OutboxPublisher : BackgroundService
                 props.Persistent = true;
                 props.MessageId = message.Id.ToString(); // consumers deduplicate on this id
                 props.Type = message.Type;
+                props.CorrelationId = message.CorrelationId; // the worker logs under the same id
 
                 channel.BasicPublish("", _options.QueueName, props, Encoding.UTF8.GetBytes(message.Payload));
                 channel.WaitForConfirmsOrDie(TimeSpan.FromSeconds(5));

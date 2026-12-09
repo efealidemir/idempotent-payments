@@ -13,6 +13,9 @@ public class OutboxMessage
 
     /// <summary>Earliest time of the next publish attempt after a failure (exponential backoff).</summary>
     public DateTimeOffset? NextAttemptAt { get; set; }
+
+    /// <summary>Correlation id of the request that produced this event, copied onto the RabbitMQ message.</summary>
+    public string? CorrelationId { get; set; }
 }
 
 /// <summary>Message ids already handled by a consumer (idempotent consumer pattern).</summary>
