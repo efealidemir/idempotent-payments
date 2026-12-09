@@ -32,6 +32,7 @@ public class PaymentsDbContext : DbContext
         {
             b.HasKey(m => m.Id);
             b.Property(m => m.Type).HasMaxLength(128).IsRequired();
+            b.Property(m => m.CorrelationId).HasMaxLength(64);
             b.HasIndex(m => m.PublishedAt);
         });
 

@@ -5,6 +5,8 @@ using Payments.Core.Domain;
 using Payments.Core.Messaging;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
+using Payments.Core.Observability;
+using Serilog.Context;
 
 namespace Payments.Worker;
 
@@ -63,6 +65,12 @@ public class PaymentCreatedConsumer : BackgroundService
             DeadLetter(delivery);
             return;
         }
+
+        // Same correlation id as the HTTP request that created the payment (copied by the outbox).
+        var correlationId = CorrelationContext.Normalize(delivery.BasicProperties.CorrelationId);
+        CorrelationContext.Current = correlationId;
+        using var correlationScope = LogContext.PushProperty(CorrelationContext.LogProperty, correlationId);
+        using var messageScope = LogContext.PushProperty("MessageId", messageId);
 
         try
         {
@@ -134,6 +142,7 @@ public class PaymentCreatedConsumer : BackgroundService
         props.Persistent = true;
         props.MessageId = delivery.BasicProperties.MessageId; // same id: deduplication still works
         props.Type = delivery.BasicProperties.Type;
+        props.CorrelationId = delivery.BasicProperties.CorrelationId; // keep the trail across retries
         props.Headers = new Dictionary<string, object> { [RetryCountHeader] = retryCount };
 
         _channel.BasicPublish("", _options.QueueName, props, delivery.Body);
