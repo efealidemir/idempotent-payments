@@ -4,7 +4,7 @@
 
 A small payment-processing service that shows how to accept payment requests **exactly once**, even when clients retry, the network fails or messages are delivered twice.
 
-> Status: work in progress. The solution builds with no errors or warnings on .NET 8 and the unit tests pass; the Docker Compose stack (SQL Server + RabbitMQ) has not been run end to end yet.
+> Status: CI builds the solution on .NET 8 and runs the unit tests and the integration tests against real SQL Server and RabbitMQ (Testcontainers). The `docker compose up` path itself has not been run end to end yet.
 
 ## Why this project
 
@@ -19,22 +19,33 @@ Payment APIs have to survive retries: a mobile client times out and sends the sa
 
 ## Architecture
 
+```mermaid
+flowchart LR
+    C([Client]) -- "POST /payments<br/>Idempotency-Key<br/>X-Correlation-Id" --> API[Payments.Api]
+    API -- "one transaction:<br/>Payments row + OutboxMessages row" --> DB[(SQL Server)]
+    PUB["OutboxPublisher<br/>(background service)"] -- "polls unpublished rows,<br/>backoff on failure" --> DB
+    PUB -- "publish + confirm<br/>MessageId, CorrelationId" --> Q[[RabbitMQ<br/>payments.created]]
+    Q -- deliver --> W[Payments.Worker]
+    Q -. "unreadable or 3 failed retries" .-> DLQ[[payments.created.dlq]]
+    W -- "skip if MessageId already processed;<br/>status + ProcessedMessages in one transaction" --> DB
+    W -- authorize --> BANK[Bank / acquirer<br/>simulated]
 ```
-client ──POST /payments (Idempotency-Key)──▶ Payments.Api
-                                               │  one SQL transaction:
-                                               │   • Payments row
-                                               │   • OutboxMessages row
-                                               ▼
-                                          SQL Server
-                                               ▲
-             OutboxPublisher (BackgroundService) │ polls unprocessed rows
-                                               ▼
-                                          RabbitMQ  (queue: payments.created)
-                                               ▼
-                                         Payments.Worker
-                                           • skips message ids already in ProcessedMessages
-                                           • simulates bank authorization
-                                           • updates payment status + ProcessedMessages in one transaction
+
+What happens when the same request arrives twice at the same moment:
+
+```mermaid
+sequenceDiagram
+    participant A as Request A
+    participant B as Request B (retry)
+    participant DB as SQL Server
+    A->>DB: key exists? no
+    B->>DB: key exists? no
+    A->>DB: INSERT payment + outbox
+    B->>DB: INSERT payment + outbox
+    DB-->>A: committed
+    DB-->>B: unique index violation
+    B->>DB: read the winner's row
+    B-->>B: same body → 200 + same payment (Idempotent-Replayed)<br/>different body → 422
 ```
 
 | Project | Role |
@@ -42,9 +53,10 @@ client ──POST /payments (Idempotency-Key)──▶ Payments.Api
 | `src/Payments.Core` | Domain model, EF Core `PaymentsDbContext`, `PaymentService` (idempotency logic), RabbitMQ helpers |
 | `src/Payments.Api` | Minimal API (`POST /payments`, `GET /payments/{id}`), outbox publisher |
 | `src/Payments.Worker` | Consumer that authorizes payments idempotently |
-| `tests/Payments.Tests` | xUnit tests: idempotency rules, the concurrent-request race (on SQLite, which enforces the unique index), retry policy |
+| `tests/Payments.Tests` | Fast unit tests: idempotency rules, the concurrent-request race (on SQLite, which enforces the unique index), retry policy, correlation id, health checks |
+| `tests/Payments.IntegrationTests` | The whole stack against real SQL Server and RabbitMQ in Docker (Testcontainers): end-to-end flow, retries, readiness, and the 1,000-request concurrency test |
 
-Stack: .NET 8, ASP.NET Core minimal APIs, EF Core (SQL Server), RabbitMQ, Docker Compose, xUnit, GitHub Actions.
+Stack: .NET 8, ASP.NET Core minimal APIs, EF Core (SQL Server), RabbitMQ, Serilog, Docker Compose, xUnit, Testcontainers, GitHub Actions.
 
 ## Run it
 
@@ -90,17 +102,49 @@ Unsafe values (spaces, line breaks, longer than 64 characters) are replaced with
 ## Tests
 
 ```bash
-dotnet test
+dotnet test tests/Payments.Tests              # unit tests, no dependencies, a few seconds
+dotnet test tests/Payments.IntegrationTests   # needs Docker running: starts SQL Server and RabbitMQ
+dotnet test                                   # everything (what CI runs)
 ```
+
+The integration tests start nothing by hand: Testcontainers launches SQL Server and RabbitMQ, the API runs in-process (`WebApplicationFactory`) and the worker as a hosted service, all wired with the same registrations as production.
+
+| Integration test | What it proves |
+| --- | --- |
+| End to end | `POST` → outbox → RabbitMQ → worker → `Authorized`; the event is published once, keeps the request's correlation id and is processed once |
+| Declined | an amount above the simulated bank limit ends `Declined` |
+| Retry / key reuse | the same request returns the same payment with `Idempotent-Replayed: true`; a different body under the same key gets `422` |
+| Readiness | `/health/ready` reports SQL Server and RabbitMQ healthy |
+| **1,000 concurrent retries** | 1,000 identical requests, 100 in flight at once: one `201`, 999 `200` with the same id, **one** payment row and **one** outbox event |
+| **200 payments × 5 retries** | 1,000 interleaved requests: exactly 200 payments stored |
+
+The load tests print their throughput in the test output. They assert correctness, not speed: CI machines vary too much for timing assertions to mean anything.
 
 ## Roadmap
 
 1. **Week 1 — make it run:** `dotnet build`, `docker compose up`, the two curl calls above work, tests pass in CI.
 2. **Week 2 — robustness (done):** handle the unique-index race (two identical requests in parallel), publisher retry with exponential backoff, dead-letter queue for poison messages.
 3. **Week 3 — observability (done):** structured logs (Serilog), correlation id from HTTP request to worker, health checks for SQL Server and RabbitMQ.
-4. **Week 4 — polish for recruiters:** integration tests with Testcontainers, a load test showing no duplicates under 1,000 concurrent retries, an architecture diagram, and a short write-up of the design decisions in this README.
+4. **Week 4 — integration and polish (done):** integration tests with Testcontainers, a load test showing no duplicates under 1,000 concurrent retries, an architecture diagram, and a short write-up of the design decisions in this README.
 
 Optional later: refunds (also idempotent), webhook notifications to merchants with signed payloads, deployment to Azure Container Apps.
+
+## Design decisions
+
+**Why a unique index, not a lock or a cache check.** The "does this key exist?" check alone cannot stop duplicates: two requests can pass it at the same moment. A distributed lock (Redis) would work but adds a dependency that can fail on its own. The database already has to store the payment, so a unique index on `(MerchantId, IdempotencyKey)` makes the insert itself the arbiter: exactly one wins, every time, and the loser reads the winner's row. The 1,000-request test exercises this against real SQL Server.
+
+**Why a transactional outbox, not "save then publish".** Saving the payment and then publishing to RabbitMQ are two systems: a crash between them loses the event, and publishing first can announce a payment that was never stored. Writing the event to an `OutboxMessages` table in the same transaction as the payment makes both happen or neither. A background publisher sends it later, with publisher confirms and exponential backoff.
+
+**Why at-least-once plus an idempotent consumer, not exactly-once delivery.** Brokers redeliver: after a crash, a network blip or a retry. Instead of trying to prevent duplicates in transit, the worker records each processed `MessageId` in the same transaction as the status change, so a second delivery changes nothing. On a transient failure the message is republished *before* the original is acknowledged: a crash can then cause a duplicate, which is harmless, but never a loss.
+
+**Why hash the request body.** An idempotency key reused with a different amount is a client bug. Returning the old payment would hide it; creating a new one would break the promise of the key. Storing a SHA-256 of the normalized body lets the API answer `422` instead.
+
+**Trade-offs and what a production system would add.**
+- The outbox is polled every second; change data capture (Debezium) or SQL Server's `OUTPUT` into a queue table would cut latency.
+- `EnsureCreated` stands in for EF Core migrations.
+- The bank call is simulated. A real one must itself be idempotent (send the payment id as the acquirer's idempotency key), or a crash between the bank call and the commit could charge twice.
+- `X-Merchant-Id` stands in for real authentication (OAuth client credentials or mTLS).
+- Idempotency keys are kept forever here; real APIs expire them (for example after 24 hours).
 
 ## Design notes
 

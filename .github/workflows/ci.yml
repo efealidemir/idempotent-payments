@@ -15,4 +15,5 @@ jobs:
           dotnet-version: 8.0.x
       - run: dotnet restore
       - run: dotnet build --no-restore -c Release
-      - run: dotnet test --no-build -c Release --verbosity normal
+      # Integration tests start SQL Server and RabbitMQ with Testcontainers (Docker is available on ubuntu-latest).
+      - run: dotnet test --no-build -c Release --logger "console;verbosity=detailed"

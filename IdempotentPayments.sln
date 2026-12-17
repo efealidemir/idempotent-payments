@@ -11,6 +11,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Payments.Worker", "src\Paym
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Payments.Tests", "tests\Payments.Tests\Payments.Tests.csproj", "{250D8C96-1E77-4568-886E-97D20C0A5C3C}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Payments.IntegrationTests", "tests\Payments.IntegrationTests\Payments.IntegrationTests.csproj", "{A4A4AD9E-D159-422F-A963-87B2F52965A1}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -33,5 +35,9 @@ Global
 		{250D8C96-1E77-4568-886E-97D20C0A5C3C}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{250D8C96-1E77-4568-886E-97D20C0A5C3C}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{250D8C96-1E77-4568-886E-97D20C0A5C3C}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A4A4AD9E-D159-422F-A963-87B2F52965A1}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A4A4AD9E-D159-422F-A963-87B2F52965A1}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A4A4AD9E-D159-422F-A963-87B2F52965A1}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A4A4AD9E-D159-422F-A963-87B2F52965A1}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 EndGlobal
