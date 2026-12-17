@@ -14,7 +14,8 @@ Payment APIs have to survive retries: a mobile client times out and sends the sa
 - **Transactional outbox**: the payment row and the "payment created" event are saved in the same database transaction, then published to RabbitMQ by a background service.
 - **Idempotent consumer**: the worker records every processed message id, so a redelivered message changes nothing.
 - **Retries with exponential backoff** on the publisher side (2 s, 4 s, 8 s ... capped at 5 min); at-least-once delivery end to end.
-- **Retry then dead-letter** on the consumer side: unreadable messages go straight to `payments.created.dlq`; transient failures are retried 3 times (`x-retry-count` header) before being dead-lettered.
+- **Retry then dead-letter** on the consumer side: unreadable messages go straight to `payments.events.dlq`; transient failures are retried 3 times (`x-retry-count` header) before being dead-lettered.
+- **Refunds**: full and partial refunds, also idempotent; an optimistic-concurrency check makes it impossible to refund more than the payment, even when refunds arrive at the same time.
 - **Observability**: structured JSON logs (Serilog), one correlation id followed from the HTTP request through the outbox and RabbitMQ to the worker, and liveness/readiness health checks for SQL Server and RabbitMQ.
 
 ## Architecture
@@ -24,9 +25,9 @@ flowchart LR
     C([Client]) -- "POST /payments<br/>Idempotency-Key<br/>X-Correlation-Id" --> API[Payments.Api]
     API -- "one transaction:<br/>Payments row + OutboxMessages row" --> DB[(SQL Server)]
     PUB["OutboxPublisher<br/>(background service)"] -- "polls unpublished rows,<br/>backoff on failure" --> DB
-    PUB -- "publish + confirm<br/>MessageId, CorrelationId" --> Q[[RabbitMQ<br/>payments.created]]
+    PUB -- "publish + confirm<br/>MessageId, CorrelationId" --> Q[[RabbitMQ<br/>payments.events]]
     Q -- deliver --> W[Payments.Worker]
-    Q -. "unreadable or 3 failed retries" .-> DLQ[[payments.created.dlq]]
+    Q -. "unreadable or 3 failed retries" .-> DLQ[[payments.events.dlq]]
     W -- "skip if MessageId already processed;<br/>status + ProcessedMessages in one transaction" --> DB
     W -- authorize --> BANK[Bank / acquirer<br/>simulated]
 ```
@@ -78,6 +79,41 @@ Send the same request again: you get the same payment back (`Idempotent-Replayed
 
 RabbitMQ management UI: http://localhost:15672 (guest / guest).
 
+## Refunds
+
+Refund part or all of an authorized payment. The `Idempotency-Key` works as for payments: a retry returns the same refund.
+
+```bash
+curl -i -X POST http://localhost:8080/payments/{paymentId}/refunds \
+  -H "Content-Type: application/json" \
+  -H "X-Merchant-Id: merchant-1" \
+  -H "Idempotency-Key: refund-0001" \
+  -d '{"amount": 20.00, "reason": "damaged item"}'
+
+curl http://localhost:8080/payments/{paymentId}/refunds -H "X-Merchant-Id: merchant-1"
+```
+
+| Response | When |
+| --- | --- |
+| `201 Created` | refund accepted, status `Pending`; the worker asks the bank and moves it to `Succeeded` or `Failed` |
+| `200 OK` + `Idempotent-Replayed: true` | same key, same body: the existing refund |
+| `404 Not Found` | no such payment for this merchant |
+| `409 Conflict` | the payment is not refundable (`Pending` or `Declined`) |
+| `422 Unprocessable Entity` | more than what is left to refund, or the key was used with a different body |
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending: POST /payments
+    Pending --> Authorized: bank accepts
+    Pending --> Declined: bank refuses
+    Authorized --> PartiallyRefunded: refund succeeds, money left
+    PartiallyRefunded --> PartiallyRefunded: another partial refund
+    Authorized --> Refunded: refund of the full amount
+    PartiallyRefunded --> Refunded: refunds reach the full amount
+```
+
+In this demo an authorization is also the capture: there is no separate capture step. A refund always uses the payment's currency. The simulated bank refuses refunds to the test card `tok_refund_declined`; the refund then ends `Failed` and the amount can be refunded again.
+
 ## Observability
 
 **Correlation id.** Send `X-Correlation-Id: my-trace-1` with a request (or let the API create one; it is returned in the response header). The id is stored on the outbox row, copied to the RabbitMQ message's `correlation_id` property and pushed into the worker's log context, so one search finds every log line of one payment across both services:
@@ -117,6 +153,8 @@ The integration tests start nothing by hand: Testcontainers launches SQL Server 
 | Readiness | `/health/ready` reports SQL Server and RabbitMQ healthy |
 | **1,000 concurrent retries** | 1,000 identical requests, 100 in flight at once: one `201`, 999 `200` with the same id, **one** payment row and **one** outbox event |
 | **200 payments × 5 retries** | 1,000 interleaved requests: exactly 200 payments stored |
+| Refund flow | partial then full refund through the worker: `PartiallyRefunded`, then `Refunded`; retry returns the same refund; over-refund `422`; declined payment `409`; bank refusal ends `Failed` and frees the amount |
+| **50 concurrent refunds** | 50 different refunds of 10 EUR on a 100 EUR payment, 25 in flight: exactly 10 accepted, 40 `422`, never more than 100 EUR reserved |
 
 The load tests print their throughput in the test output. They assert correctness, not speed: CI machines vary too much for timing assertions to mean anything.
 
@@ -127,7 +165,7 @@ The load tests print their throughput in the test output. They assert correctnes
 3. **Week 3 — observability (done):** structured logs (Serilog), correlation id from HTTP request to worker, health checks for SQL Server and RabbitMQ.
 4. **Week 4 — integration and polish (done):** integration tests with Testcontainers, a load test showing no duplicates under 1,000 concurrent retries, an architecture diagram, and a short write-up of the design decisions in this README.
 
-Optional later: refunds (also idempotent), webhook notifications to merchants with signed payloads, deployment to Azure Container Apps.
+Optional later: webhook notifications to merchants with signed payloads, deployment to Azure Container Apps.
 
 ## Design decisions
 
@@ -136,6 +174,8 @@ Optional later: refunds (also idempotent), webhook notifications to merchants wi
 **Why a transactional outbox, not "save then publish".** Saving the payment and then publishing to RabbitMQ are two systems: a crash between them loses the event, and publishing first can announce a payment that was never stored. Writing the event to an `OutboxMessages` table in the same transaction as the payment makes both happen or neither. A background publisher sends it later, with publisher confirms and exponential backoff.
 
 **Why at-least-once plus an idempotent consumer, not exactly-once delivery.** Brokers redeliver: after a crash, a network blip or a retry. Instead of trying to prevent duplicates in transit, the worker records each processed `MessageId` in the same transaction as the status change, so a second delivery changes nothing. On a transient failure the message is republished *before* the original is acknowledged: a crash can then cause a duplicate, which is harmless, but never a loss.
+
+**Why optimistic concurrency for refunds.** Two refunds of 60 on a 100 EUR payment are each valid alone; together they are not. Each refund reserves its amount on the payment row, and the row carries a `Version` that every change increments. If another refund committed in between, our `UPDATE ... WHERE Version = @read` touches no row, EF Core raises a concurrency conflict, and the request starts over with fresh numbers: it either still fits or gets `422`. No lock is held while the client waits, and the 50-refund test checks the invariant against real SQL Server. The amount is reserved when the refund is created and released if the bank refuses, so money in flight can never be refunded twice.
 
 **Why hash the request body.** An idempotency key reused with a different amount is a client bug. Returning the old payment would hide it; creating a new one would break the promise of the key. Storing a SHA-256 of the normalized body lets the API answer `422` instead.
 

@@ -18,7 +18,9 @@ public static class WorkerServiceCollectionExtensions
         services.Configure<RabbitMqOptions>(configuration.GetSection("RabbitMq"));
         services.AddSingleton<IBankAuthorizer, FakeBankAuthorizer>();
         services.AddScoped<PaymentAuthorizationHandler>();
-        services.AddHostedService<PaymentCreatedConsumer>();
+        services.AddSingleton<IBankRefunder, FakeBankRefunder>();
+        services.AddScoped<RefundHandler>();
+        services.AddHostedService<PaymentEventsConsumer>();
         return services;
     }
 }

@@ -22,6 +22,7 @@ builder.Services.AddDbContext<PaymentsDbContext>(o =>
     o.UseSqlServer(builder.Configuration.GetConnectionString("Payments")));
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddScoped<PaymentService>();
+builder.Services.AddScoped<RefundService>();
 builder.Services.Configure<RabbitMqOptions>(builder.Configuration.GetSection("RabbitMq"));
 builder.Services.AddHostedService<OutboxPublisher>();
 
