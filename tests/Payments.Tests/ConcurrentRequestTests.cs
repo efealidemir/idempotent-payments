@@ -10,7 +10,7 @@ namespace Payments.Tests;
 
 /// <summary>
 /// Two identical requests race: both see "no payment yet", both try to insert.
-/// The unique index (MerchantId, IdempotencyKey) must let exactly one win, and the loser
+/// The unique index on the idempotency record (scope, merchant, key) must let exactly one win, and the loser
 /// must return the winner's payment instead of failing or creating a duplicate.
 /// SQLite is used (not the EF in-memory provider) because it enforces unique indexes.
 /// </summary>
@@ -95,17 +95,10 @@ public sealed class ConcurrentRequestTests : IDisposable
             {
                 _done = true;
                 await using var other = _createDb(Array.Empty<IInterceptor>());
-                var winner = Payment.Create(_merchantId, _key, PaymentService.Hash(_request),
-                    _request.Amount, _request.Currency, _request.CardToken, DateTimeOffset.UtcNow);
-                other.Payments.Add(winner);
-                other.OutboxMessages.Add(new OutboxMessage
-                {
-                    Type = nameof(PaymentCreated),
-                    Payload = "{}",
-                    OccurredAt = DateTimeOffset.UtcNow
-                });
-                await other.SaveChangesAsync(cancellationToken);
-                WinnerId = winner.Id;
+                var winner = await new PaymentService(other, TimeProvider.System)
+                    .CreateAsync(_merchantId, _key, _request, cancellationToken);
+                Assert.Equal(CreatePaymentOutcome.Created, winner.Outcome);
+                WinnerId = winner.Payment!.Id;
             }
 
             return result;

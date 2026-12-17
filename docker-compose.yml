@@ -7,6 +7,11 @@ services:
     ports:
       - "1433:1433"
 
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
   rabbitmq:
     image: rabbitmq:3.13-management
     ports:
@@ -20,12 +25,14 @@ services:
     environment:
       ConnectionStrings__Payments: "Server=sqlserver,1433;Database=Payments;User Id=sa;Password=Your_strong_Passw0rd;TrustServerCertificate=True"
       RabbitMq__HostName: rabbitmq
+      Redis__Configuration: "redis:6379,abortConnect=false,connectTimeout=1000,syncTimeout=500,asyncTimeout=500"
       ASPNETCORE_URLS: http://+:8080
     ports:
       - "8080:8080"
     depends_on:
       - sqlserver
       - rabbitmq
+      - redis
     restart: on-failure # SQL Server can take a few seconds to accept connections
 
   worker:

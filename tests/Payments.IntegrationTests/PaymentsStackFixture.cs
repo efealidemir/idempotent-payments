@@ -7,12 +7,13 @@ using Payments.Core.Data;
 using Payments.Worker;
 using Testcontainers.MsSql;
 using Testcontainers.RabbitMq;
+using Testcontainers.Redis;
 using Xunit;
 
 namespace Payments.IntegrationTests;
 
 /// <summary>
-/// Starts the real dependencies once for all integration tests: SQL Server and RabbitMQ in Docker
+/// Starts the real dependencies once for all integration tests: SQL Server, RabbitMQ and Redis in Docker
 /// (Testcontainers), the API in-process (WebApplicationFactory) and the worker as a hosted service.
 /// Nothing is mocked: the unique index, the outbox, the broker and the consumer are the real ones.
 /// </summary>
@@ -28,6 +29,8 @@ public sealed class PaymentsStackFixture : IAsyncLifetime
         .WithPassword(RabbitPassword)
         .Build();
 
+    private readonly RedisContainer _redis = new RedisBuilder().Build();
+
     private IHost? _worker;
 
     public WebApplicationFactory<Program> Api { get; private set; } = default!;
@@ -35,7 +38,7 @@ public sealed class PaymentsStackFixture : IAsyncLifetime
 
     public async Task InitializeAsync()
     {
-        await Task.WhenAll(_sql.StartAsync(), _rabbit.StartAsync());
+        await Task.WhenAll(_sql.StartAsync(), _rabbit.StartAsync(), _redis.StartAsync());
 
         ConnectionString = new SqlConnectionStringBuilder(_sql.GetConnectionString())
         {
@@ -49,7 +52,8 @@ public sealed class PaymentsStackFixture : IAsyncLifetime
             ["RabbitMq:Port"] = _rabbit.GetMappedPublicPort(RabbitMqBuilder.RabbitMqPort).ToString(),
             ["RabbitMq:UserName"] = RabbitUser,
             ["RabbitMq:Password"] = RabbitPassword,
-            ["RabbitMq:QueueName"] = "payments.events"
+            ["RabbitMq:QueueName"] = "payments.events",
+            ["Redis:Configuration"] = _redis.GetConnectionString()
         };
 
         Api = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
@@ -82,6 +86,7 @@ public sealed class PaymentsStackFixture : IAsyncLifetime
         if (Api is not null)
             await Api.DisposeAsync();
 
+        await _redis.DisposeAsync();
         await _rabbit.DisposeAsync();
         await _sql.DisposeAsync();
     }

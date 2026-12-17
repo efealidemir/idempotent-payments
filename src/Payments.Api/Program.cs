@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.EntityFrameworkCore;
 using Payments.Api;
 using Payments.Api.Endpoints;
@@ -23,12 +24,34 @@ builder.Services.AddDbContext<PaymentsDbContext>(o =>
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddScoped<PaymentService>();
 builder.Services.AddScoped<RefundService>();
+
+// Idempotency keys live 24 h by default (section "Idempotency"); expired ones are deleted in the background.
+builder.Services.Configure<IdempotencyOptions>(builder.Configuration.GetSection("Idempotency"));
+builder.Services.AddScoped<IdempotencyStore>();
+builder.Services.AddHostedService<IdempotencyKeyCleanupService>();
+
+// Redis is optional: without "Redis:Configuration" every lookup goes to SQL Server.
+var redisConfiguration = builder.Configuration["Redis:Configuration"];
+if (!string.IsNullOrWhiteSpace(redisConfiguration))
+{
+    builder.Services.AddStackExchangeRedisCache(o =>
+    {
+        o.Configuration = redisConfiguration;
+        o.InstanceName = "payments:";
+    });
+}
 builder.Services.Configure<RabbitMqOptions>(builder.Configuration.GetSection("RabbitMq"));
 builder.Services.AddHostedService<OutboxPublisher>();
 
-builder.Services.AddHealthChecks()
+var healthChecks = builder.Services.AddHealthChecks()
     .AddDbContextCheck<PaymentsDbContext>("sqlserver", tags: ["ready"])
     .AddCheck<RabbitMqHealthCheck>("rabbitmq", tags: ["ready"]);
+if (!string.IsNullOrWhiteSpace(redisConfiguration))
+{
+    // Degraded, not Unhealthy: the API keeps working from SQL Server when Redis is down,
+    // so a Redis outage must not take the instance out of the load balancer.
+    healthChecks.AddCheck<RedisHealthCheck>("redis", failureStatus: HealthStatus.Degraded, tags: ["ready"]);
+}
 
 var app = builder.Build();
 

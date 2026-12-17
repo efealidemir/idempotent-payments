@@ -9,6 +9,7 @@ public class PaymentsDbContext : DbContext
 
     public DbSet<Payment> Payments => Set<Payment>();
     public DbSet<Refund> Refunds => Set<Refund>();
+    public DbSet<IdempotencyRecord> IdempotencyRecords => Set<IdempotencyRecord>();
     public DbSet<OutboxMessage> OutboxMessages => Set<OutboxMessage>();
     public DbSet<ProcessedMessage> ProcessedMessages => Set<ProcessedMessage>();
 
@@ -29,8 +30,9 @@ public class PaymentsDbContext : DbContext
             b.Property(p => p.Version).IsConcurrencyToken();
             b.Ignore(p => p.RefundableAmount);
 
-            // The core of idempotency: one payment per merchant + key, enforced by the database.
-            b.HasIndex(p => new { p.MerchantId, p.IdempotencyKey }).IsUnique();
+            // Kept for traceability; uniqueness of live keys is enforced on IdempotencyRecords,
+            // so a key can be used again once it has expired.
+            b.HasIndex(p => new { p.MerchantId, p.IdempotencyKey });
         });
 
         modelBuilder.Entity<Refund>(b =>
@@ -46,8 +48,20 @@ public class PaymentsDbContext : DbContext
             b.HasOne<Payment>().WithMany().HasForeignKey(r => r.PaymentId).OnDelete(DeleteBehavior.Restrict);
             b.HasIndex(r => r.PaymentId);
 
-            // Same rule as payments: one refund per merchant + idempotency key.
-            b.HasIndex(r => new { r.MerchantId, r.IdempotencyKey }).IsUnique();
+            b.HasIndex(r => new { r.MerchantId, r.IdempotencyKey });
+        });
+
+        modelBuilder.Entity<IdempotencyRecord>(b =>
+        {
+            b.HasKey(r => r.Id);
+            b.Property(r => r.Scope).HasMaxLength(16).IsRequired();
+            b.Property(r => r.MerchantId).HasMaxLength(64).IsRequired();
+            b.Property(r => r.Key).HasMaxLength(128).IsRequired();
+            b.Property(r => r.RequestHash).HasMaxLength(64).IsRequired();
+
+            // The core of idempotency: one live record per scope + merchant + key, enforced by the database.
+            b.HasIndex(r => new { r.Scope, r.MerchantId, r.Key }).IsUnique();
+            b.HasIndex(r => r.ExpiresAtUtc); // for the cleanup job
         });
 
         modelBuilder.Entity<OutboxMessage>(b =>

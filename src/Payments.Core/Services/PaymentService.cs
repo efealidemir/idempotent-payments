@@ -24,11 +24,13 @@ public class PaymentService
 {
     private readonly PaymentsDbContext _db;
     private readonly TimeProvider _clock;
+    private readonly IdempotencyStore _idempotency;
 
-    public PaymentService(PaymentsDbContext db, TimeProvider clock)
+    public PaymentService(PaymentsDbContext db, TimeProvider clock, IdempotencyStore? idempotency = null)
     {
         _db = db;
         _clock = clock;
+        _idempotency = idempotency ?? new IdempotencyStore(db, clock);
     }
 
     public async Task<CreatePaymentResult> CreateAsync(
@@ -39,15 +41,16 @@ public class PaymentService
     {
         var requestHash = Hash(request);
 
-        var existing = await FindAsync(merchantId, idempotencyKey, ct);
+        var existing = await _idempotency.FindAsync(IdempotencyScope.Payment, merchantId, idempotencyKey, ct);
         if (existing is not null)
-            return Compare(existing, requestHash);
+            return await ReplayAsync(existing, requestHash, ct);
 
         var now = _clock.GetUtcNow();
         var payment = Payment.Create(merchantId, idempotencyKey, requestHash,
             request.Amount, request.Currency, request.CardToken, now);
 
         _db.Payments.Add(payment);
+        var record = _idempotency.Add(IdempotencyScope.Payment, merchantId, idempotencyKey, requestHash, payment.Id);
         _db.OutboxMessages.Add(new OutboxMessage
         {
             Type = nameof(PaymentCreated),
@@ -59,30 +62,32 @@ public class PaymentService
 
         try
         {
-            // Payment + outbox row are committed atomically by a single SaveChanges.
+            // Payment + idempotency record + outbox row are committed atomically by a single SaveChanges.
             await _db.SaveChangesAsync(ct);
-            return new CreatePaymentResult(CreatePaymentOutcome.Created, payment);
         }
         catch (DbUpdateException)
         {
-            // Another request with the same key won the race (unique index violation).
+            // Another request with the same key won the race (unique index on the idempotency record).
             // Forget our tracked entities and return what the winner stored.
             _db.ChangeTracker.Clear();
             var winner = await FindWinnerAsync(merchantId, idempotencyKey, ct);
             if (winner is null) throw;
-            return Compare(winner, requestHash);
+            return await ReplayAsync(winner, requestHash, ct);
         }
+
+        await _idempotency.CacheAsync(record, ct);
+        return new CreatePaymentResult(CreatePaymentOutcome.Created, payment);
     }
 
     /// <summary>
     /// Under heavy contention SQL Server can also end our insert as a deadlock victim while the
     /// winning transaction is still committing. Look again a few times before giving up.
     /// </summary>
-    private async Task<Payment?> FindWinnerAsync(string merchantId, string key, CancellationToken ct)
+    private async Task<IdempotencyRecord?> FindWinnerAsync(string merchantId, string key, CancellationToken ct)
     {
         for (var attempt = 0; attempt < 5; attempt++)
         {
-            var winner = await FindAsync(merchantId, key, ct);
+            var winner = await _idempotency.FindAsync(IdempotencyScope.Payment, merchantId, key, ct);
             if (winner is not null) return winner;
             await Task.Delay(TimeSpan.FromMilliseconds(20 * (attempt + 1)), ct);
         }
@@ -94,14 +99,15 @@ public class PaymentService
         _db.Payments.AsNoTracking()
             .FirstOrDefaultAsync(p => p.Id == id && p.MerchantId == merchantId, ct);
 
-    private Task<Payment?> FindAsync(string merchantId, string key, CancellationToken ct) =>
-        _db.Payments.AsNoTracking()
-            .FirstOrDefaultAsync(p => p.MerchantId == merchantId && p.IdempotencyKey == key, ct);
+    private async Task<CreatePaymentResult> ReplayAsync(IdempotencyRecord record, string requestHash, CancellationToken ct)
+    {
+        if (record.RequestHash != requestHash)
+            return new CreatePaymentResult(CreatePaymentOutcome.KeyReusedWithDifferentRequest, null);
 
-    private static CreatePaymentResult Compare(Payment existing, string requestHash) =>
-        existing.RequestHash == requestHash
-            ? new CreatePaymentResult(CreatePaymentOutcome.Replayed, existing)
-            : new CreatePaymentResult(CreatePaymentOutcome.KeyReusedWithDifferentRequest, null);
+        var payment = await _db.Payments.AsNoTracking().FirstOrDefaultAsync(p => p.Id == record.ResourceId, ct)
+                      ?? throw new InvalidOperationException($"Idempotency record points to missing payment {record.ResourceId}.");
+        return new CreatePaymentResult(CreatePaymentOutcome.Replayed, payment);
+    }
 
     public static string Hash(CreatePaymentRequest request)
     {
