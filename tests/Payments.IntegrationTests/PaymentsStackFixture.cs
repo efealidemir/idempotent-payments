@@ -49,7 +49,7 @@ public sealed class PaymentsStackFixture : IAsyncLifetime
             ["RabbitMq:Port"] = _rabbit.GetMappedPublicPort(RabbitMqBuilder.RabbitMqPort).ToString(),
             ["RabbitMq:UserName"] = RabbitUser,
             ["RabbitMq:Password"] = RabbitPassword,
-            ["RabbitMq:QueueName"] = "payments.created"
+            ["RabbitMq:QueueName"] = "payments.events"
         };
 
         Api = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>

@@ -10,16 +10,16 @@ using Serilog.Context;
 
 namespace Payments.Worker;
 
-public class PaymentCreatedConsumer : BackgroundService
+public class PaymentEventsConsumer : BackgroundService
 {
     private readonly IServiceScopeFactory _scopes;
     private readonly RabbitMqOptions _options;
-    private readonly ILogger<PaymentCreatedConsumer> _logger;
+    private readonly ILogger<PaymentEventsConsumer> _logger;
     private IConnection? _connection;
     private IModel? _channel;
 
-    public PaymentCreatedConsumer(IServiceScopeFactory scopes, IOptions<RabbitMqOptions> options,
-        ILogger<PaymentCreatedConsumer> logger)
+    public PaymentEventsConsumer(IServiceScopeFactory scopes, IOptions<RabbitMqOptions> options,
+        ILogger<PaymentEventsConsumer> logger)
     {
         _scopes = scopes;
         _options = options.Value;
@@ -56,12 +56,12 @@ public class PaymentCreatedConsumer : BackgroundService
 
     private async Task OnMessageAsync(BasicDeliverEventArgs delivery, CancellationToken ct)
     {
-        // 1. Poison messages (unreadable) can never succeed: dead-letter them immediately.
+        // 1. Poison messages (unreadable or of an unknown type) can never succeed: dead-letter them now.
         if (!Guid.TryParse(delivery.BasicProperties.MessageId, out var messageId)
-            || !TryDeserialize(delivery, out var message))
+            || !TryCreateHandler(delivery, messageId, out var handle))
         {
-            _logger.LogError("Unreadable message (tag {DeliveryTag}); sending it to the dead-letter queue",
-                delivery.DeliveryTag);
+            _logger.LogError("Unreadable message of type {Type} (tag {DeliveryTag}); sending it to the dead-letter queue",
+                delivery.BasicProperties.Type, delivery.DeliveryTag);
             DeadLetter(delivery);
             return;
         }
@@ -75,8 +75,7 @@ public class PaymentCreatedConsumer : BackgroundService
         try
         {
             using var scope = _scopes.CreateScope();
-            var handler = scope.ServiceProvider.GetRequiredService<PaymentAuthorizationHandler>();
-            await handler.HandleAsync(messageId, message!, ct);
+            await handle!(scope.ServiceProvider, ct);
 
             _channel!.BasicAck(delivery.DeliveryTag, multiple: false);
         }
@@ -104,16 +103,36 @@ public class PaymentCreatedConsumer : BackgroundService
     private const int MaxRetries = 3;
     private const string RetryCountHeader = "x-retry-count";
 
-    private static bool TryDeserialize(BasicDeliverEventArgs delivery, out PaymentCreated? message)
+    /// <summary>Picks the handler from the message type set by the outbox publisher.</summary>
+    private static bool TryCreateHandler(BasicDeliverEventArgs delivery, Guid messageId,
+        out Func<IServiceProvider, CancellationToken, Task>? handle)
     {
+        handle = null;
         try
         {
-            message = JsonSerializer.Deserialize<PaymentCreated>(Encoding.UTF8.GetString(delivery.Body.Span));
-            return message is not null;
+            var json = Encoding.UTF8.GetString(delivery.Body.Span);
+            switch (delivery.BasicProperties.Type)
+            {
+                case nameof(PaymentCreated):
+                    var payment = JsonSerializer.Deserialize<PaymentCreated>(json);
+                    if (payment is null) return false;
+                    handle = (services, ct) => services.GetRequiredService<PaymentAuthorizationHandler>()
+                        .HandleAsync(messageId, payment, ct);
+                    return true;
+
+                case nameof(RefundRequested):
+                    var refund = JsonSerializer.Deserialize<RefundRequested>(json);
+                    if (refund is null) return false;
+                    handle = (services, ct) => services.GetRequiredService<RefundHandler>()
+                        .HandleAsync(messageId, refund, ct);
+                    return true;
+
+                default:
+                    return false;
+            }
         }
         catch (JsonException)
         {
-            message = null;
             return false;
         }
     }
