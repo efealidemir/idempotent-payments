@@ -68,10 +68,26 @@ public class PaymentService
             // Another request with the same key won the race (unique index violation).
             // Forget our tracked entities and return what the winner stored.
             _db.ChangeTracker.Clear();
-            var winner = await FindAsync(merchantId, idempotencyKey, ct);
+            var winner = await FindWinnerAsync(merchantId, idempotencyKey, ct);
             if (winner is null) throw;
             return Compare(winner, requestHash);
         }
+    }
+
+    /// <summary>
+    /// Under heavy contention SQL Server can also end our insert as a deadlock victim while the
+    /// winning transaction is still committing. Look again a few times before giving up.
+    /// </summary>
+    private async Task<Payment?> FindWinnerAsync(string merchantId, string key, CancellationToken ct)
+    {
+        for (var attempt = 0; attempt < 5; attempt++)
+        {
+            var winner = await FindAsync(merchantId, key, ct);
+            if (winner is not null) return winner;
+            await Task.Delay(TimeSpan.FromMilliseconds(20 * (attempt + 1)), ct);
+        }
+
+        return null;
     }
 
     public Task<Payment?> GetAsync(string merchantId, Guid id, CancellationToken ct = default) =>
