@@ -138,6 +138,9 @@ public class IdempotencyStore
 
     private async Task DeleteAsync(IdempotencyRecord record, CancellationToken ct)
     {
+        // Lookups run before the caller adds anything, so starting from an empty change tracker is safe
+        // and avoids a clash with a tracked copy of the same record.
+        _db.ChangeTracker.Clear();
         _db.IdempotencyRecords.Remove(record);
         try
         {
