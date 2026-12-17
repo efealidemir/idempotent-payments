@@ -34,11 +34,13 @@ public class RefundService
 
     private readonly PaymentsDbContext _db;
     private readonly TimeProvider _clock;
+    private readonly IdempotencyStore _idempotency;
 
-    public RefundService(PaymentsDbContext db, TimeProvider clock)
+    public RefundService(PaymentsDbContext db, TimeProvider clock, IdempotencyStore? idempotency = null)
     {
         _db = db;
         _clock = clock;
+        _idempotency = idempotency ?? new IdempotencyStore(db, clock);
     }
 
     public async Task<CreateRefundResult> CreateAsync(
@@ -54,9 +56,9 @@ public class RefundService
         {
             _db.ChangeTracker.Clear();
 
-            var existing = await FindAsync(merchantId, idempotencyKey, ct);
+            var existing = await _idempotency.FindAsync(IdempotencyScope.Refund, merchantId, idempotencyKey, ct);
             if (existing is not null)
-                return Compare(existing, requestHash);
+                return await ReplayAsync(existing, requestHash, ct);
 
             var payment = await _db.Payments
                 .FirstOrDefaultAsync(p => p.Id == paymentId && p.MerchantId == merchantId, ct);
@@ -74,6 +76,7 @@ public class RefundService
 
             var refund = Refund.Create(payment, idempotencyKey, requestHash, request.Amount, request.Reason, now);
             _db.Refunds.Add(refund);
+            var record = _idempotency.Add(IdempotencyScope.Refund, merchantId, idempotencyKey, requestHash, refund.Id);
             _db.OutboxMessages.Add(new OutboxMessage
             {
                 Type = nameof(RefundRequested),
@@ -87,6 +90,7 @@ public class RefundService
             {
                 // Payment (reserved amount + version check), refund and outbox row: one transaction.
                 await _db.SaveChangesAsync(ct);
+                await _idempotency.CacheAsync(record, ct);
                 return new CreateRefundResult(CreateRefundOutcome.Created, refund, payment);
             }
             catch (DbUpdateConcurrencyException) when (attempt < MaxAttempts)
@@ -99,9 +103,9 @@ public class RefundService
                 // Most likely the same idempotency key won a race (unique index). Return the winner;
                 // if there is none (e.g. we were a deadlock victim), try again.
                 _db.ChangeTracker.Clear();
-                var winner = await FindAsync(merchantId, idempotencyKey, ct);
+                var winner = await _idempotency.FindAsync(IdempotencyScope.Refund, merchantId, idempotencyKey, ct);
                 if (winner is not null)
-                    return Compare(winner, requestHash);
+                    return await ReplayAsync(winner, requestHash, ct);
                 if (attempt >= MaxAttempts)
                     throw;
                 await Backoff(attempt, ct);
@@ -115,14 +119,15 @@ public class RefundService
             .OrderBy(r => r.CreatedAt)
             .ToListAsync(ct);
 
-    private Task<Refund?> FindAsync(string merchantId, string key, CancellationToken ct) =>
-        _db.Refunds.AsNoTracking()
-            .FirstOrDefaultAsync(r => r.MerchantId == merchantId && r.IdempotencyKey == key, ct);
+    private async Task<CreateRefundResult> ReplayAsync(IdempotencyRecord record, string requestHash, CancellationToken ct)
+    {
+        if (record.RequestHash != requestHash)
+            return new CreateRefundResult(CreateRefundOutcome.KeyReusedWithDifferentRequest);
 
-    private static CreateRefundResult Compare(Refund existing, string requestHash) =>
-        existing.RequestHash == requestHash
-            ? new CreateRefundResult(CreateRefundOutcome.Replayed, existing)
-            : new CreateRefundResult(CreateRefundOutcome.KeyReusedWithDifferentRequest);
+        var refund = await _db.Refunds.AsNoTracking().FirstOrDefaultAsync(r => r.Id == record.ResourceId, ct)
+                     ?? throw new InvalidOperationException($"Idempotency record points to missing refund {record.ResourceId}.");
+        return new CreateRefundResult(CreateRefundOutcome.Replayed, refund);
+    }
 
     // Small random delay so competing requests do not retry in lockstep.
     private static Task Backoff(int attempt, CancellationToken ct) =>

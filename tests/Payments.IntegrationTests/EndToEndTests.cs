@@ -2,6 +2,10 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Distributed;
+using Microsoft.Extensions.DependencyInjection;
+using Payments.Core.Domain;
+using Payments.Core.Services;
 using Payments.Worker;
 using Xunit;
 
@@ -104,5 +108,21 @@ public class EndToEndTests
         var checks = body.RootElement.GetProperty("checks");
         Assert.Equal("Healthy", checks.GetProperty("sqlserver").GetProperty("status").GetString());
         Assert.Equal("Healthy", checks.GetProperty("rabbitmq").GetProperty("status").GetString());
+        Assert.Equal("Healthy", checks.GetProperty("redis").GetProperty("status").GetString());
+    }
+
+    [Fact]
+    public async Task A_new_payment_key_is_stored_in_redis()
+    {
+        var client = _stack.Api.CreateClient();
+        var merchant = "m-" + Guid.NewGuid().ToString("N")[..8];
+
+        using var response = await client.SendAsync(ApiClient.CreatePayment(merchant, "key-cached"));
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+
+        var cache = _stack.Api.Services.GetRequiredService<IDistributedCache>();
+        var cached = await cache.GetStringAsync(
+            IdempotencyStore.CacheKey(IdempotencyScope.Payment, merchant, "key-cached"));
+        Assert.NotNull(cached);
     }
 }
