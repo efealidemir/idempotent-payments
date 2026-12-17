@@ -5,6 +5,7 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Payments.Core.Data;
 using Payments.Core.Domain;
+using Payments.Core.Observability;
 
 namespace Payments.Core.Services;
 
@@ -52,7 +53,8 @@ public class PaymentService
             Type = nameof(PaymentCreated),
             Payload = JsonSerializer.Serialize(
                 new PaymentCreated(payment.Id, payment.MerchantId, payment.Amount, payment.Currency)),
-            OccurredAt = now
+            OccurredAt = now,
+            CorrelationId = CorrelationContext.Current
         });
 
         try
